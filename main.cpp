@@ -32,8 +32,8 @@ int main() {
     prop.location.type = hipMemLocationTypeDevice;
     prop.location.id = 0;
 
-    // Simulate allocating 3 consecutive sub-buffers of different sizes
-    std::vector<size_t> regions = {2379776, 7864320, 6533120};
+    // Simulate allocating 3 consecutive sub-buffers of different sizes (GB scale)
+    std::vector<size_t> regions = {2ull * 1024 * 1024 * 1024, 4ull * 1024 * 1024 * 1024, 2ull * 1024 * 1024 * 1024};
 
     // Round regions to granularity alignment
     for (size_t &size : regions) {
@@ -60,6 +60,11 @@ int main() {
 
         // CRITICAL BUG TRIGGER: Calling hipMemSetAccess on a sub-buffer within the reserved VA range
         HIP_CHECK(hipMemSetAccess(start_ptr, regions[i], &access, 1));
+
+        // Test GPU access by copying data to the VMM address
+        std::vector<char> host_data(1024, 0x55);
+        HIP_CHECK(hipMemcpyHtoD(start_ptr, host_data.data(), host_data.size()));
+        printf("Successfully copied 1024 bytes to VMM address %p\n", start_ptr);
 
         pool_size += regions[i];
     }
