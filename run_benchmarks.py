@@ -52,6 +52,7 @@ def run_benchmark(llama_dir, build_name, model_path, lib_dir):
     
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = lib_dir
+    env["HIP_VISIBLE_DEVICES"] = "0"  # discrete GPU only, skip iGPU
     
     print(f"=== Running benchmark: {build_name} ===")
     output = run_cmd(cmd, env=env)
@@ -93,6 +94,31 @@ def main():
     if not os.path.exists(args.llama_dir):
         print(f"Error: llama.cpp directory not found at {args.llama_dir}")
         sys.exit(1)
+
+    # Pre-flight: check VRAM availability
+    try:
+        smi = subprocess.run(
+            "rocm-smi --showmeminfo vram", shell=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        total_vram = used_vram = 0
+        for line in smi.stdout.splitlines():
+            if "GPU[0]" in line and "Total Memory" in line and "Used" not in line:
+                total_vram = int(line.split(":")[-1].strip())
+            elif "GPU[0]" in line and "Used Memory" in line:
+                used_vram = int(line.split(":")[-1].strip())
+        if total_vram > 0 and used_vram > 0:
+            free_gb = (total_vram - used_vram) / (1024**3)
+            used_gb = used_vram / (1024**3)
+            if free_gb < 22:
+                print(f"\033[91mError: Only {free_gb:.1f} GB VRAM free ({used_gb:.1f} GB in use).\033[0m")
+                print("The benchmark needs ~21 GB to load the model.")
+                print("Stop the inference server first:  kill $(pgrep llama-server)")
+                sys.exit(1)
+            else:
+                print(f"VRAM check: {free_gb:.1f} GB free — OK")
+    except Exception:
+        pass  # rocm-smi not available; proceed anyway
 
     # 1. Build VMM version
     build_llama(args.llama_dir, "build-vmm", "OFF", args.threads)

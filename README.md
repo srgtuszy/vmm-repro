@@ -1,69 +1,107 @@
-# ROCm VMM hipMemSetAccess Bug Reproducer
+# ROCm VMM Bug Reproducer & Fix Verification
 
-This is a standalone C++ reproduction project for the AMD ROCm/HIP Virtual Memory Management (VMM) issue where `hipMemSetAccess` unexpectedly returns `hipErrorInvalidValue` (invalid argument) when setting access permissions on mapped sub-buffers within a reserved virtual address space.
+Standalone reproduction, verification, and benchmarking toolkit for the AMD ROCm/HIP Virtual Memory Management (VMM) issue where `hipMemSetAccess` returns `hipErrorInvalidValue` on RDNA4 GPUs (`gfx1201`).
 
-This bug is a blocker for running machine learning frameworks (such as `llama.cpp` and `vLLM`) with VMM enabled on ROCm 7.1.0 and 7.2.4.
+This bug is a blocker for running inference libraries (`llama.cpp`, `vLLM`) with VMM enabled on ROCm 7.1.0 / 7.2.4.
 
 ## Related Issues
-*   **ROCm Core Issue:** [ROCm/ROCm#6521](https://github.com/ROCm/ROCm/issues/6521)
-*   **ROCm Systems Issue:** [ROCm/rocm-systems#2516](https://github.com/ROCm/rocm-systems/issues/2516)
+
+- **ROCm Systems Issue:** [ROCm/rocm-systems#2516](https://github.com/ROCm/rocm-systems/issues/2516)
+- **Fix PR:** [srgtuszy/rocm-systems — users/srgtuszy/fix-vmm-rdna4-develop-2516](https://github.com/srgtuszy/rocm-systems/tree/users/srgtuszy/fix-vmm-rdna4-develop-2516)
 
 ---
 
-## Technical Details
+## Root Cause
 
-In the VMM workflow, virtual memory management is split into three steps:
-1.  **Reserve Address Space:** Reserve a large contiguous range of virtual addresses (e.g. 32 GB for KV caches) using `hipMemAddressReserve`.
-2.  **Create and Map Handles:** Dynamically create physical memory handles with `hipMemCreate` and map them to consecutive offsets in the reserved virtual memory pool using `hipMemMap`.
-3.  **Set Access Flags:** Enable read/write access permissions on the mapped sub-buffers using `hipMemSetAccess`.
+Two bugs combine to break VMM on RDNA4:
 
-### Root Cause
-Under ROCm 7.1.0/7.2.4, the validation check inside `hipMemSetAccess` incorrectly compares the requested target `size` to the *accumulated* buffer size of all mappings in the virtual address space (e.g. `if (accumulated_buffer_size != size)`) rather than checking against the individual mapped handle's size. Once multiple blocks are mapped, subsequent sub-buffer calls fail validation and return `hipErrorInvalidValue`.
+1. **Granularity alignment (RDNA4-specific):** `hipMemGetAllocationGranularity` reports 4 KB for device memory, but the RDNA4 GMC page-table walker requires 2 MB huge-page alignment. 4 KB mappings cause hardware `WALKER_ERROR` page faults when matrix-core instructions touch unaligned boundaries.
+
+2. **Sub-buffer validation (all architectures):** The `hipMemSetAccess` validation loop accumulates sub-buffer sizes starting from index 0, so any `hipMemSetAccess` call targeting a sub-buffer at offset > 0 fails with `hipErrorInvalidValue`.
 
 ---
 
-## Build and Run Instructions
+## Repository Contents
+
+| File | Description |
+|------|-------------|
+| `issue2516_repro.cpp` | Minimal C++ reproducer — maps 3 contiguous VMM regions and sets access |
+| `range_validation_test.cpp` | Exhaustive sub-buffer boundary validation test |
+| `main.cpp` | Original VMM reproducer from issue #2516 |
+| `verify_fix.py` | **End-to-end script:** reproduces the bug, cherry-picks the fix, and verifies it |
+| `run_benchmarks.py` | **Benchmark script:** builds VMM-enabled and VMM-disabled `llama-bench`, runs both, and compares |
+| `benchmark_server.py` | Concurrent inference benchmark against a running llama.cpp server |
+| `build.sh` | Simple build helper for the C++ reproducers |
+
+---
+
+## Quick Start
 
 ### Prerequisites
-*   AMD GPU with VMM support.
-*   ROCm/HIP toolkit installed (usually in `/opt/rocm`).
 
-### Step 1: Compile the Reproducer
-Run the build script:
+- AMD GPU with ROCm 7.2.x installed at `/opt/rocm`
+- `hipcc` on `PATH`
+- Python 3.8+
+- ~6 GB disk for the sparse monorepo clone + build artifacts
+
+### 1. Reproduce the bug & verify the fix
+
 ```bash
-./build.sh
+python3 verify_fix.py
 ```
-*(Note: The build script automatically pins compilation to the GCC 13 toolchain to bypass missing C++ cmath/cstdlib headers under GCC 14 on Ubuntu 24.04).*
 
-### Step 2: Run the Reproducer
+This will:
+1. Sparse-clone `ROCm/rocm-systems` (`projects/clr` only) at `release/rocm-rel-7.2`
+2. Build the **unpatched** CLR runtime
+3. Compile & run `issue2516_repro.cpp` — expects `hipErrorInvalidValue` (**reproduces the bug**)
+4. Cherry-pick the fix commit from `srgtuszy/rocm-systems`
+5. Rebuild the **patched** CLR runtime
+6. Run the reproducer again — expects `SUCCESS` (**verifies the fix**)
+
+Options:
 ```bash
-./vmm_reproducer
+python3 verify_fix.py --workdir /tmp/vmm-verify -j 16   # custom location, 16 threads
+python3 verify_fix.py --skip-clone                       # reuse existing clone
 ```
 
----
+### 2. Run performance benchmarks (VMM vs non-VMM)
 
-## Expected Output
-
-### Bug Triggered (Unpatched ROCm)
-On an unpatched ROCm runtime, the program successfully maps the first two segments but fails on the third mapping step:
-
-```log
-Device recommended VMM granularity: 4096 bytes
-Reserved virtual memory pool at 0x70c8b2000000
-[0] Mapping & setting access for 2379776 bytes at 0x70c8b2000000
-[1] Mapping & setting access for 7864320 bytes at 0x70c8b2245000
-[2] Mapping & setting access for 6533120 bytes at 0x70c8b29c5000
-Error: hipErrorInvalidValue: invalid argument at line 62
+```bash
+python3 run_benchmarks.py
 ```
 
-### Bug Fixed (Patched ROCm)
-Once the validation checks are corrected in `hipamd/src/hip_vm.cpp` to validate individual sub-buffers correctly, the output will succeed:
+This will:
+1. Build `llama-bench` with VMM **enabled** (`-DGGML_HIP_NO_VMM=OFF`)
+2. Build `llama-bench` with VMM **disabled** (`-DGGML_HIP_NO_VMM=ON`)
+3. Run both at depths 0 / 16k / 65k / 127k
+4. Output a Markdown comparison table to `benchmark_comparison.md`
 
-```log
-Device recommended VMM granularity: 4096 bytes
-Reserved virtual memory pool at 0x70c8b2000000
-[0] Mapping & setting access for 2379776 bytes at 0x70c8b2000000
-[1] Mapping & setting access for 7864320 bytes at 0x70c8b2245000
-[2] Mapping & setting access for 6533120 bytes at 0x70c8b29c5000
-Success! VMM check passed.
+Options:
+```bash
+python3 run_benchmarks.py \
+    --model /path/to/model.gguf \
+    --llama-dir /path/to/llama.cpp \
+    --lib-dir /path/to/patched/hip/lib \
+    --threads 16
 ```
+
+### 3. Manual reproducer build & run
+
+```bash
+./build.sh                    # compile main.cpp → vmm_reproducer
+./vmm_reproducer              # run against system-installed HIP runtime
+```
+
+Or compile the standalone issue reproducer directly:
+```bash
+hipcc -O3 -std=c++17 issue2516_repro.cpp -o issue2516_repro
+./issue2516_repro
+```
+
+### 4. Server benchmark
+
+```bash
+export LLAMA_API_KEY="your-api-key"   # optional, omit if server has no auth
+python3 benchmark_server.py
+```
+
